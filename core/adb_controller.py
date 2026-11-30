@@ -11,6 +11,29 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# BlueStacks exposes adb on localhost, but adb never discovers it by itself:
+# without an explicit "adb connect" the device stays invisible and every
+# command fails with "no devices/emulators found". These endpoints are tried
+# when no device is attached. Override with ADB_ENDPOINTS="host:port,...",
+# or disable the fallback entirely with ADB_AUTO_CONNECT=0.
+DEFAULT_ADB_ENDPOINTS = ("127.0.0.1:5555", "127.0.0.1:5556", "127.0.0.1:5565")
+AUTO_CONNECT_TIMEOUT = 5
+
+
+def _auto_connect_enabled():
+    return os.environ.get("ADB_AUTO_CONNECT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _auto_connect_endpoints():
+    raw = os.environ.get("ADB_ENDPOINTS", "")
+    endpoints = [e.strip() for e in raw.split(",") if e.strip()]
+    return endpoints or list(DEFAULT_ADB_ENDPOINTS)
+
 
 class ADBController:
     def __init__(self, adb_path, serial=None):
@@ -19,25 +42,67 @@ class ADBController:
         # so a bare "adb" call fails with "more than one device/emulator".
         self.serial = serial or os.environ.get("ADB_SERIAL") or self._detect_serial()
 
-    def _detect_serial(self):
-        """Pick the device to control when more than one is attached"""
-        try:
-            result = subprocess.run(
-                [self.adb_path, "devices"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=15,
-            )
-        except Exception as e:
-            logger.warning(f"Could not list adb devices: {e}")
-            return None
+    def _list_devices(self):
+        """Serials of the devices adb currently reports as online"""
+        result = subprocess.run(
+            [self.adb_path, "devices"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
 
         devices = []
         for line in result.stdout.splitlines()[1:]:
             parts = line.split()
             if len(parts) >= 2 and parts[1] == "device":
                 devices.append(parts[0])
+        return devices
+
+    def _auto_connect(self):
+        """Try to attach a local emulator and return the online devices"""
+        for endpoint in _auto_connect_endpoints():
+            try:
+                result = subprocess.run(
+                    [self.adb_path, "connect", endpoint],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=AUTO_CONNECT_TIMEOUT,
+                )
+            except Exception as e:
+                logger.debug(f"adb connect {endpoint} failed: {e}")
+                continue
+
+            output = (result.stdout + result.stderr).strip()
+            last_line = output.splitlines()[-1] if output else ""
+            if not last_line.startswith(("connected to", "already connected to")):
+                logger.debug(f"adb connect {endpoint}: {last_line or 'no output'}")
+                continue
+
+            devices = self._list_devices()
+            if endpoint in devices:
+                logger.info(f"Auto-connected adb device {endpoint}")
+                return devices
+            logger.debug(f"adb connect {endpoint} reported success but device is not online")
+
+        return []
+
+    def _detect_serial(self):
+        """Pick the device to control when more than one is attached"""
+        try:
+            devices = self._list_devices()
+        except Exception as e:
+            logger.warning(f"Could not list adb devices: {e}")
+            devices = []
+
+        if not devices and _auto_connect_enabled():
+            logger.info("No adb device found, trying to auto-connect to a local emulator")
+            try:
+                devices = self._auto_connect()
+            except Exception as e:
+                logger.warning(f"Auto-connect failed: {e}")
+                devices = []
 
         if not devices:
             logger.warning("No online adb device found")
