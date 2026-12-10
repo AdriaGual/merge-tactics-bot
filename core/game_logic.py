@@ -1,10 +1,10 @@
 """
 Core game logic for the Merge Tactics bot.
 
-A deploy phase is the only moment with real decisions: pop the quest orbs, then
-spend the elixir on the shop while preferring duplicates (a duplicate merges and
-refunds one elixir). The vision side lives in BoardReader, the decision rules in
-DeployPlanner, and this class keeps the per-match state.
+A deploy phase is the only moment with real decisions: spend the elixir on the
+shop while preferring duplicates (a duplicate merges and refunds one elixir) and
+the card that completes a trait. The vision side lives in BoardReader, the
+decision rules in DeployPlanner, and this class keeps the per-match state.
 """
 
 import logging

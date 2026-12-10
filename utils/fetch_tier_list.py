@@ -86,16 +86,37 @@ def parse(html):
     }
 
 
+def _current_season():
+    """Season of the file the bot reads now, or None"""
+    try:
+        with open(OUT_FILE, encoding="utf-8") as f:
+            return json.load(f).get("season")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--print", dest="print_only", action="store_true",
                         help="print the parsed result without writing the file")
+    parser.add_argument("--force", action="store_true",
+                        help="write even when the source still ranks an older season")
     args = parser.parse_args()
 
     data = parse(fetch_html())
     text = json.dumps(data, indent=4, ensure_ascii=False)
     if args.print_only:
         print(text)
+        return
+
+    # CrownStats keeps publishing while its board is still mid-transition, so it
+    # can report the season before the one the bot plays. Never let an older
+    # board overwrite a newer file.
+    current = _current_season()
+    if (not args.force and current is not None and data["season"] is not None
+            and data["season"] <= current):
+        print(f"[tier] source still ranks season {data['season']}, "
+              f"file is season {current}: keeping {OUT_FILE} (use --force to overwrite)")
         return
 
     with open(OUT_FILE, "w", encoding="utf-8") as f:

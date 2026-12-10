@@ -107,15 +107,27 @@ python bot.py --duration 1800 # stop after 30 minutes
 
 There is no manual composition to set. The bot reads the current season's troop
 tier list (S/A/B/C/D) from CrownStats and builds its target comp from the S/A/B
-troops in `config/season_tier.json`: it merges duplicates first, then buys the
-strongest target troop it can afford, and never spends elixir on C/D troops, so
-it commits to a good comp instead of diluting the roster.
+troops in `config/season_tier.json`: it merges duplicates first, then buys a
+troop of its six-troop plan, and never spends elixir on C/D troops, so it commits
+to one good comp instead of diluting the roster. `config/target_comp.py` builds
+that plan from the tier list and the two traits of every troop (a trait pays at
+2, 4 and 6 troops of the same trait).
+
+Season 12 rosters come from Merge Tactics GG (`https://mergetactics.gg/troops`),
+because the CrownStats board still ranks Season 11. `config/unit_costs.py` and
+`config/traits.py` hold the same season: the 29-troop pool, its elixir costs,
+and the two traits of every troop. Troops that only arrive from a quest reward
+(Barbarian, Executioner, Giant Skeleton, Goblin Demolisher, Royal Giant) are out
+of the target comp.
 
 Refresh the season data whenever the roster changes:
 
 ```bash
 python utils/fetch_tier_list.py
 ```
+
+The refresh tool keeps the current file when the source still ranks an older
+season. Use `--force` to overwrite it anyway.
 
 If the JSON is missing it falls back to the last known list in
 `config/target_comp.py`.

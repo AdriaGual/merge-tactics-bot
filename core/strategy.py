@@ -3,11 +3,19 @@ Purchase planning for a Merge Tactics deploy phase.
 
 What actually wins this mode is merging: buying a duplicate of a troop already
 deployed merges it into the next star and refunds one elixir, so a duplicate is
-almost always the best thing on the shelf. The shop does not reroll on its own;
-a purchase replaces that slot with a new card, so the planner keeps buying - the
-strongest target troop (see config/target_comp.py) or, if none is offered, the
-cheapest card - to cycle the shop and find duplicates faster. When the bench is
-full a purchase has no effect, so it sells one reserve unit and carries on.
+almost always the best thing on the shelf. The bot commits to a fixed six-troop
+plan (see config/target_comp.build_plan) and fills its roster with that plan; an
+off-plan troop must be S/A/B and it stops at six kinds, so the elixir goes to a
+comp instead of a random new kind every round.
+
+The shop keeps its three cards until one is bought, so a shelf with nothing
+from the plan is cycled with one cheap purchase; that purchase is limited to one
+per phase, because a junk card only takes elixir and a bench slot. When the
+bench is full a purchase has no effect, so the planner sells one reserve unit
+and carries on.
+
+Season 12 gives every troop two traits, and a trait pays off at 2, 4 and 6
+troops of that trait, so a card that completes a threshold outranks a tier step.
 """
 
 import logging
@@ -20,13 +28,18 @@ from config.board_layout import (
     SELL_BUTTON,
     SELL_THRESHOLD,
 )
-from config.target_comp import TARGET_COMP, target_rank
+from config.target_comp import PLAN, TARGET_COMP, target_rank
+from config.traits import reaches_threshold
 
 logger = logging.getLogger(__name__)
 
 # Keeping the roster narrow is what makes merges reachable: every extra kind of
 # troop spreads the same elixir over more copies.
-MAX_DISTINCT_TROOPS = 6
+MAX_DISTINCT_TROOPS = len(PLAN)
+# The shop keeps its three cards until one is bought, so a full roster that never
+# buys would stall the rest of the match. After this many deploy phases with no
+# purchase, one card is bought anyway to cycle the shop.
+STALL_REROLLS = 2
 # Star level thresholds: copies needed for 2, 3 and 4 stars
 STAR_STEPS = (2, 4, 8)
 
@@ -37,11 +50,20 @@ class RunState:
 
     copies: dict = field(default_factory=dict)
     purchases: list = field(default_factory=list)
+    # Deploy phases in a row with nothing bought (the shop did not change)
+    stall: int = 0
+    # The comp this match is built around, strongest first
+    plan: list = field(default_factory=lambda: list(PLAN))
 
     def buy(self, name):
         self.copies[name] = self.copies.get(name, 0) + 1
         self.purchases.append(name)
+        self.stall = 0
         return self.copies[name]
+
+    def plan_owned(self):
+        """How many kinds of the plan the roster already holds"""
+        return sum(1 for name in self.copies if name in self.plan)
 
     def star(self, name):
         copies = self.copies.get(name, 0)
@@ -78,35 +100,73 @@ class DeployPlanner:
         if not affordable:
             return None
 
-        # 1. A duplicate merges a deployed troop and hands one elixir back.
-        duplicates = [card for card in affordable if card.name in state.copies]
+        plan = state.plan
+        owned = set(state.copies)
+
+        # 1. A duplicate merges a deployed troop and hands one elixir back, so it
+        #    is almost always the best card on the shelf. A plan duplicate wins
+        #    over an off-plan one, but merging either is a real upgrade.
+        duplicates = [card for card in affordable if card.name in owned]
         if duplicates:
-            duplicates.sort(key=lambda card: (state.copies_to_next_star(card.name), card.cost))
+            duplicates.sort(
+                key=lambda card: (
+                    card.name not in plan,
+                    state.copies_to_next_star(card.name),
+                    card.cost,
+                )
+            )
             return duplicates[0]
 
-        # 2. Strengthen the target comp if a target troop is on offer.
-        targets = [card for card in affordable if card.name in TARGET_COMP]
-        if targets:
-            targets.sort(key=lambda card: (target_rank(card.name), card.cost))
-            return targets[0]
+        # 2. The plan troops come first, and as many of them as the elixir can
+        #    buy: a troop that stays on the board is worth more than elixir in
+        #    the bank. A card that takes a trait to 2, 4 or 6 troops beats a step
+        #    down the plan.
+        plan_new = [
+            card for card in affordable
+            if card.name in plan and card.name not in owned
+        ]
+        if plan_new:
+            board = sorted(owned)
+            plan_new.sort(
+                key=lambda card: (
+                    not reaches_threshold(board, card.name),
+                    plan.index(card.name),
+                    card.cost,
+                )
+            )
+            return plan_new[0]
 
-        # 3. Nothing we want on the shelf. Buy the cheapest card anyway: a
-        #    purchase replaces that shop slot with a new card, so buying rerolls
-        #    the shop and lets a target/duplicate appear instead of stalling
-        #    with the same three cards every round.
-        return min(affordable, key=lambda card: card.cost)
+        # 3. A shelf with no plan troop must still use the elixir on a strong
+        #    troop: any other S/A/B troop of the buy list is worth a slot, C/D
+        #    never is. This stops once the roster holds MAX_DISTINCT_TROOPS
+        #    kinds, because a wider roster only spreads the same elixir.
+        if len(owned) < MAX_DISTINCT_TROOPS:
+            other = [
+                card for card in affordable
+                if card.name in TARGET_COMP and card.name not in owned
+            ]
+            if other:
+                board = sorted(owned)
+                other.sort(
+                    key=lambda card: (
+                        not reaches_threshold(board, card.name),
+                        target_rank(card.name),
+                        card.cost,
+                    )
+                )
+                return other[0]
+
+        # 4. The shelf holds nothing we want, and the shop keeps its three cards
+        #    until one is bought. After STALL_REROLLS phases with no buy, take the
+        #    cheapest card to cycle the shop. One purchase per phase: a junk card
+        #    only takes elixir and a bench slot.
+        if state.stall >= STALL_REROLLS:
+            return min(affordable, key=lambda card: card.cost)
+
+        return None
 
     def play(self, screen, state, max_buys=6, dry_run=False):
-        """Play one deploy phase: pop the orbs, then spend the elixir"""
-        orbs = self.reader.orbs(screen)
-        for x, y in orbs:
-            logger.info(f"[ORB] popping quest orb at ({x}, {y})")
-            if not dry_run:
-                self.adb.tap(x, y)
-                time.sleep(self.tap_delay)
-        if orbs and not dry_run:
-            screen = self.adb.screenshot()
-
+        """Play one deploy phase: read the shop, then spend the elixir"""
         elixir = self._read_elixir(screen)
         if elixir is None and not dry_run:
             # A round opens with a modal notification that covers the elixir
@@ -128,14 +188,17 @@ class DeployPlanner:
                 reason = "no_elixir"
                 break
             cards = self.reader.shop_cards(screen)
-            if not cards and not dry_run:
-                # The purchase animation briefly hides the shop; retry before
-                # giving up so leftover elixir is not wasted.
-                for _ in range(5):
-                    time.sleep(0.6)
-                    screen = self.adb.screenshot()
-                    cards = self.reader.shop_cards(screen)
-                    if cards:
+            if len(cards) < 3 and not dry_run:
+                # The shop always shows three cards, so a partial read means a
+                # purchase animation or a busy frame hid one. Retry before
+                # deciding with half the shop, or leftover elixir is wasted.
+                for _ in range(3):
+                    time.sleep(0.5)
+                    fresh = self.adb.screenshot()
+                    more = self.reader.shop_cards(fresh)
+                    if len(more) > len(cards):
+                        screen, cards = fresh, more
+                    if len(cards) == 3:
                         break
             if not cards:
                 # Could not see the shop at all. Do not treat this as a decision:
@@ -145,6 +208,7 @@ class DeployPlanner:
                 break
             choice = self.choose(cards, elixir, state)
             if choice is None:
+                state.stall += 1
                 reason = self._save_reason(cards, elixir, state)
                 logger.info(
                     f"[SHOP] saving {elixir} elixir ({reason}) | "
@@ -189,7 +253,6 @@ class DeployPlanner:
         summary = {
             "elixir": elixir,
             "bought": bought,
-            "orbs": len(orbs),
             "units": units_after,
             "units_before": units_before,
             "roster": state.report(),
@@ -225,11 +288,9 @@ class DeployPlanner:
         affordable = [card for card in cards if card.cost <= elixir]
         if not affordable:
             return "nothing affordable"
-        if len(state.copies) >= MAX_DISTINCT_TROOPS and all(
-            card.name not in state.copies for card in affordable
-        ):
+        if len(state.copies) >= MAX_DISTINCT_TROOPS:
             return f"roster full ({MAX_DISTINCT_TROOPS} kinds), waiting for duplicates"
-        return "no target troop on offer"
+        return "no plan troop on offer"
 
     def _read_elixir(self, screen):
         if screen is None:
